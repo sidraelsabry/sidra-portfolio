@@ -121,9 +121,9 @@ Then open `http://localhost:8000`. Opening `index.html` straight from disk also 
 3. The page appears at `https://<username>.github.io/<repository>/` within a minute or two.
 
 Nothing else is needed: there is no build, no dependencies and no secrets. The daily workflow
-needs one setting to be allowed to commit: **Settings → Actions → General → Workflow
-permissions → Read and write permissions** (the workflow asks for it in its own `permissions`
-block, which is normally enough).
+declares the permissions it needs (`contents: write` to commit, `pages: write` to ask for a
+rebuild) in the workflow file itself, so there is nothing to switch on in the repository
+settings.
 
 ## Where the content came from
 
