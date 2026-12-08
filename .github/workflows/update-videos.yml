@@ -1,0 +1,87 @@
+name: Update videos from YouTube
+
+# Keeps the YouTube lists on the site in sync with her channel, without anyone
+# having to remember. It reads the channel's public feed, adds any new upload,
+# and commits the change; GitHub Pages then republishes the site.
+#
+# It runs by itself every day, and can also be started from the Actions tab:
+# Actions -> "Update videos from YouTube" -> Run workflow.
+# Facebook videos are not covered here: Facebook has no public feed, so that
+# section stays manual.
+
+on:
+  schedule:
+    # every day at 04:23 UTC (06:23 in Cairo)
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Commit even when no new video was found (tests the pipeline)"
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - "scripts/update-videos.mjs"
+      - ".github/workflows/update-videos.yml"
+
+permissions:
+  contents: write
+  pages: write
+
+concurrency:
+  group: update-videos
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get the site
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Refresh the video lists
+        env:
+          FORCE: ${{ inputs.force && '1' || '' }}
+        run: node scripts/update-videos.mjs
+
+      - name: Commit and push when something changed
+        id: commit
+        run: |
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "Nothing new, nothing to commit."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git config user.name "sidra-portfolio-bot"
+          git config user.email "sidra-portfolio-bot@users.noreply.github.com"
+          git add -A
+          git commit -m "Add new videos from YouTube"
+          git push
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Rebuild the site
+        if: steps.commit.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # A push made with the workflow token does not always start a Pages
+          # build, so ask for one explicitly, then wait until it is published.
+          api="https://api.github.com/repos/${{ github.repository }}/pages/builds"
+          curl -sS -X POST -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" "$api" > /dev/null || true
+          for i in $(seq 1 30); do
+            sleep 10
+            status=$(curl -sS -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" "$api/latest" | jq -r '.status // "unknown"')
+            echo "Pages build: $status"
+            if [ "$status" = "built" ]; then exit 0; fi
+            if [ "$status" = "errored" ]; then echo "Pages build failed"; exit 1; fi
+          done
+          echo "Pages did not finish building in time"
+          exit 1
