@@ -2,12 +2,18 @@
 /**
  * Keeps the YouTube lists on the site in sync with her channel.
  *
- * Reads the channel's public upload feed (the 15 newest uploads), adds any video
- * that is not on the site yet, saves its cover image into assets/yt/, and rewrites
- * assets/videos-data.js. Videos that are already on the site are left alone.
+ * Two sources, in this order:
+ *   1. her channel's public upload feed (the 15 newest uploads) — has titles, dates
+ *      and tells a short from a video;
+ *   2. if that feed is down, the channel's own Videos and Shorts pages, with the
+ *      title of each new upload read from YouTube's oEmbed endpoint.
  *
- * A new upload goes to the shorts list when the feed links it as /shorts/<id>.
- * When the feed cannot say, it goes to the videos list instead of being dropped.
+ * New uploads are added at the top of the right list and their cover image is saved
+ * into assets/yt/. Anything already on the site is left alone, except that a date
+ * missing from an earlier fallback run is filled in when the feed has it.
+ *
+ * When neither source answers, the run ends quietly with a warning: the feed lists
+ * the last 15 uploads, so the next day's run catches up. Nothing is lost.
  *
  * Run it by hand with:  node scripts/update-videos.mjs
  * In GitHub Actions it runs daily, from .github/workflows/update-videos.yml.
@@ -20,25 +26,31 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 
 const CHANNEL_ID = "UCJio_14c_-1Sb0VqTH7RAxw";
+const HANDLE = "sidraelsabryworld";
 const FEED = `https://www.youtube.com/feeds/videos.xml?channel_id=${CHANNEL_ID}`;
+const TABS = {
+  videos: `https://www.youtube.com/@${HANDLE}/videos`,
+  shorts: `https://www.youtube.com/@${HANDLE}/shorts`,
+};
 const DATA_FILE = "assets/videos-data.js";
 const THUMB_DIR = "assets/yt";
+const HEARTBEAT_DAYS = 45;
 const FORCE = process.env.FORCE === "1";
 const UA =
-  "Mozilla/5.0 (compatible; sidra-portfolio-bot/1.0; +https://github.com/sidraelsabry/sidra-portfolio)";
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 async function fetchText(url, tries = 3) {
   let lastError;
   for (let attempt = 1; attempt <= tries; attempt++) {
     try {
       const res = await fetch(url, {
-        headers: { "user-agent": UA, "accept-language": "en" },
+        headers: { "user-agent": UA, "accept-language": "en-US,en;q=0.9" },
       });
       if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
       return await res.text();
     } catch (error) {
       lastError = error;
-      if (attempt < tries) await new Promise((r) => setTimeout(r, 1500 * attempt));
+      if (attempt < tries) await new Promise((r) => setTimeout(r, 2000 * attempt));
     }
   }
   throw lastError;
@@ -72,6 +84,44 @@ function parseFeed(xml) {
     });
   }
   return entries;
+}
+
+function idsFromTab(html) {
+  const ids = [];
+  for (const match of html.matchAll(/"videoId":"([A-Za-z0-9_-]{11})"/g)) {
+    if (!ids.includes(match[1])) ids.push(match[1]);
+  }
+  return ids;
+}
+
+// Fallback source: the channel's two tabs, newest first. No dates, and the title
+// of each new upload comes from oEmbed when it is added.
+async function entriesFromTabs() {
+  const [videosHtml, shortsHtml] = await Promise.all([
+    fetchText(TABS.videos),
+    fetchText(TABS.shorts),
+  ]);
+  const shorts = idsFromTab(shortsHtml);
+  const videos = idsFromTab(videosHtml).filter((id) => !shorts.includes(id));
+  const entries = [
+    ...shorts.map((id) => ({ id, title: "", date: "", isShort: true })),
+    ...videos.map((id) => ({ id, title: "", date: "", isShort: false })),
+  ];
+  if (!entries.length) throw new Error("the channel pages returned no videos");
+  return entries;
+}
+
+async function oembedTitle(id) {
+  try {
+    const raw = await fetchText(
+      `https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${id}&format=json`,
+      2
+    );
+    const title = JSON.parse(raw).title;
+    return typeof title === "string" ? title.trim() : "";
+  } catch {
+    return "";
+  }
 }
 
 async function loadExisting() {
@@ -118,28 +168,77 @@ function summary(lines) {
 }
 
 async function main() {
-  const feed = parseFeed(await fetchText(FEED));
-  const state = await loadExisting();
-  const known = new Set([...state.videos, ...state.shorts].map((item) => item.id));
-  const added = [];
+  let entries = null;
+  let source = "the upload feed";
 
-  for (const entry of feed) {
-    if (known.has(entry.id)) continue;
-    known.add(entry.id);
-    const thumb = await fetchThumb(entry.id);
-    if (entry.isShort) {
-      state.shorts.push({ id: entry.id, title: entry.title, date: entry.date, thumb });
-      added.push(`- short: ${entry.title} (${entry.date})`);
-    } else {
-      state.videos.push({ id: entry.id, title: entry.title, date: entry.date, thumb });
-      added.push(`- video: ${entry.title} (${entry.date})`);
+  try {
+    entries = parseFeed(await fetchText(FEED));
+  } catch (error) {
+    console.warn(`Upload feed unavailable (${error.message}). Trying the channel pages.`);
+  }
+
+  if (!entries) {
+    try {
+      entries = await entriesFromTabs();
+      source = "the channel pages";
+    } catch (error) {
+      console.warn(`Channel pages unavailable too (${error.message}).`);
+      entries = null;
+      source = null;
     }
   }
 
-  // GitHub switches a daily schedule off after 60 quiet days in a repository,
-  // so the file is refreshed at least every HEARTBEAT_DAYS even when nothing new
-  // arrived. That keeps the automation alive for the next upload.
-  const HEARTBEAT_DAYS = 45;
+  const state = await loadExisting();
+
+  if (!entries) {
+    console.log("::warning::YouTube did not answer, so nothing was checked today. The feed lists the last 15 uploads, so the next run catches up.");
+    await summary([
+      "### Video check",
+      "",
+      "YouTube did not answer today, so nothing was checked. Nothing is lost: the feed",
+      "lists the last 15 uploads and the next run picks up anything new.",
+    ]);
+  }
+
+  const known = new Map([...state.videos, ...state.shorts].map((item) => [item.id, item]));
+  const added = [];
+  let datesFilled = 0;
+  const newVideos = [];
+  const newShorts = [];
+
+  for (const entry of entries || []) {
+    const existing = known.get(entry.id);
+    if (existing) {
+      // fill a date left empty by an earlier fallback run
+      if (!existing.date && entry.date) {
+        existing.date = entry.date;
+        datesFilled++;
+      }
+      continue;
+    }
+    const title = entry.title || (await oembedTitle(entry.id));
+    if (!title) {
+      console.warn(`Skipping ${entry.id}: no title could be read, so it waits for the next run.`);
+      continue;
+    }
+    const thumb = await fetchThumb(entry.id);
+    const item = { id: entry.id, title, date: entry.date || "", thumb };
+    known.set(entry.id, item);
+    if (entry.isShort) {
+      newShorts.push(item);
+      added.push(`- short: ${title}${entry.date ? ` (${entry.date})` : ""}`);
+    } else {
+      newVideos.push(item);
+      added.push(`- video: ${title}${entry.date ? ` (${entry.date})` : ""}`);
+    }
+  }
+
+  // newest first, as the source lists them
+  state.videos = [...newVideos, ...state.videos];
+  state.shorts = [...newShorts, ...state.shorts];
+
+  // GitHub switches a daily schedule off after 60 quiet days in a repository, so the
+  // file is refreshed at least every HEARTBEAT_DAYS even when nothing new arrived.
   let lastRefresh = 0;
   try {
     const current = await readFile(DATA_FILE, "utf8");
@@ -151,15 +250,15 @@ async function main() {
   const quietDays = (Date.now() - lastRefresh) / 86400000;
   const heartbeat = !existsSync(DATA_FILE) || quietDays >= HEARTBEAT_DAYS;
 
-  if (!added.length && !FORCE && !heartbeat) {
-    console.log(`Nothing new: all ${feed.length} uploads in the feed are already on the site.`);
+  if (!added.length && !datesFilled && !FORCE && !heartbeat) {
+    console.log(
+      entries
+        ? `Nothing new: every upload in ${source} is already on the site.`
+        : "Nothing to do."
+    );
     await summary(["### Video check", "", "No new uploads. The site is up to date."]);
     return;
   }
-
-  const byNewest = (a, b) => (b.date || "").localeCompare(a.date || "");
-  state.videos.sort(byNewest);
-  state.shorts.sort(byNewest);
 
   const stamp = new Date().toISOString().replace(/\.\d+Z$/, "Z");
   const output =
@@ -172,19 +271,22 @@ async function main() {
     `window.SIDRA_CONFIG.shorts = ${JSON.stringify(state.shorts)};\n`;
 
   await writeFile(DATA_FILE, output, "utf8");
+  if (datesFilled) console.log(`Filled in ${datesFilled} missing date(s) from the upload feed.`);
   console.log(
     added.length
-      ? `Added ${added.length} new upload(s):\n${added.join("\n")}`
+      ? `Added ${added.length} new upload(s) from ${source}:\n${added.join("\n")}`
       : FORCE
         ? "Forced refresh, no new uploads."
-        : "Heartbeat refresh, no new uploads."
+        : datesFilled
+          ? "Dates refreshed, no new uploads."
+          : "Heartbeat refresh, no new uploads."
   );
   console.log(`Site now lists ${state.videos.length} videos and ${state.shorts.length} shorts.`);
   await summary([
     "### Video check",
     "",
     added.length
-      ? `Added ${added.length} new upload(s):`
+      ? `Added ${added.length} new upload(s) from ${source}:`
       : FORCE
         ? "Forced refresh, no new uploads."
         : "Heartbeat refresh, no new uploads.",

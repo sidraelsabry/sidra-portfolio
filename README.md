@@ -50,6 +50,11 @@ workflow commits the change. GitHub Pages then republishes the site.
 - **Shorts or video?** The feed links each upload as either `/shorts/<id>` or `/watch?v=<id>`,
   and that decides the list. If the feed cannot say, the upload goes to the videos list rather
   than being dropped.
+- **When YouTube's feed is down** (it answers 503 from time to time), the script reads her
+  channel's own Videos and Shorts pages instead and takes each new title from YouTube's
+  oEmbed endpoint. Those entries start without an upload date, and the next run that can read
+  the feed fills the date in. If neither source answers, the run ends green with a warning and
+  nothing is lost: the feed lists the last 15 uploads, so the next day catches up.
 - **Length badge:** the feed does not carry video length and YouTube will not give it to a
   plain request, so a newly added card shows its cover, title and date without the length.
 - **Videos already on the page are never touched or re-sorted.** The script only adds.
